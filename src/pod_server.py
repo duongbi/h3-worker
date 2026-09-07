@@ -79,6 +79,81 @@ def log(msg: str) -> None:
 
 
 # --------------------------------------------------------------------------
+# Sức khoẻ ComfyUI  (thêm 27/08/2026)
+# --------------------------------------------------------------------------
+# VÌ SAO CÓ: 16:09 ngày 27/08/2026 OOM killer giết ComfyUI — tiến trình lớn
+# nhất — nhưng container KHÔNG restart và pod_server vẫn sống. Hậu quả:
+# `/ping` vẫn trả {"ok":true}, Pod vẫn xanh trên console, backend vẫn gửi job,
+# và mỗi job tải asset từ R2 xong mới chết ở
+# `httpx.ConnectError: [Errno 111] Connection refused`. Pod thành xác sống,
+# vẫn tính $0.99/h.
+#
+# main() ĐÃ chờ ComfyUI trước khi mở cổng — nhưng đó chỉ bảo vệ lúc khởi động.
+# ComfyUI chết GIỮA CHỪNG thì không ai canh. Đây là chỗ canh nó.
+#
+# Dùng trạng thái CÓ CACHE, không probe mỗi request: poller hỏi mỗi giây, và
+# một lượt HTTP đồng bộ trong do_POST là độ trễ cộng thẳng vào đường nóng.
+COMFY_WATCH_SEC = float(os.environ.get("POD_COMFY_WATCH_SEC", "10"))
+
+_comfy_state: Dict[str, Any] = {"ok": True, "info": {"ok": True}, "checked_at": 0.0}
+_comfy_state_lock = threading.Lock()
+
+
+def _mark_comfy(ok: bool, info: Dict[str, Any]) -> None:
+    with _comfy_state_lock:
+        was = _comfy_state["ok"]
+        _comfy_state.update(ok=ok, info=info, checked_at=time.time())
+    if was != ok:
+        log("ComfyUI SỐNG LẠI — nhận job trở lại."
+            if ok else
+            f"ComfyUI KHÔNG PHẢN HỒI → từ chối job mới bằng 503. Chi tiết: {info}")
+
+
+def _comfy_status():
+    with _comfy_state_lock:
+        return _comfy_state["ok"], dict(_comfy_state["info"]), _comfy_state["checked_at"]
+
+
+def _comfy_watch_loop() -> None:
+    while True:
+        _mark_comfy(*_comfy_probe())
+        time.sleep(COMFY_WATCH_SEC)
+
+
+def _mem_snapshot() -> str:
+    """
+    RAM của container, in sau mỗi job.
+
+    Để lần ra vụ rò rỉ đưa RAM lên 85.58/86.61 GiB sau 4 ngày chạy liên tục
+    (23/08 → 27/08/2026) rồi bị OOM. Một dòng mỗi job là đủ dựng lại đường
+    cong từ log Pod — không cần script đo riêng.
+
+    Pod RunPod dùng cgroup **v1** (`/sys/fs/cgroup/memory/...`); v2 để dự phòng.
+    """
+    for base, usage in (("/sys/fs/cgroup/memory", "memory.usage_in_bytes"),
+                        ("/sys/fs/cgroup", "memory.current")):
+        try:
+            with open(f"{base}/{usage}") as f:
+                total = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        cache = rss = 0
+        try:
+            with open(f"{base}/memory.stat") as f:
+                for line in f:
+                    key, _, val = line.partition(" ")
+                    if key in ("cache", "file"):
+                        cache = int(val)
+                    elif key in ("rss", "anon"):
+                        rss = int(val)
+        except (OSError, ValueError):
+            pass
+        mb = 1024 * 1024
+        return f"RAM {total // mb}MB (rss {rss // mb}MB · cache {cache // mb}MB)"
+    return "RAM không đọc được"
+
+
+# --------------------------------------------------------------------------
 # Kho job trong RAM
 # --------------------------------------------------------------------------
 # Cố ý KHÔNG persist ra đĩa. Pod restart là ComfyUI mất luôn tiến trình đang
@@ -148,6 +223,11 @@ def _evict_old() -> None:
             if v["status"] in TERMINAL and (v.get("finished_at") or 0) < cutoff
         ]:
             _jobs.pop(jid, None)
+        # _idem trỏ tới job_id. Job đã bị xoá thì key ở đây cũng phải đi —
+        # nếu không dict này chỉ có lớn lên suốt đời Pod. Nhỏ, nhưng Pod này
+        # đã chạy 4 ngày không nghỉ nên "nhỏ mà mãi mãi" là có thật.
+        for k in [k for k, v in _idem.items() if v not in _jobs]:
+            _idem.pop(k, None)
 
 
 # --------------------------------------------------------------------------
@@ -327,6 +407,11 @@ def _worker_loop(idx: int) -> None:
             job.update(status="CANCELLED", output=None, finished_at=time.time())
             log(f"{job_id} đã huỷ")
         except Exception as e:  # noqa: BLE001
+            # Mất kết nối tới ComfyUI = ComfyUI đã chết. Đánh dấu KHÔNG KHOẺ
+            # ngay, đừng đợi vòng canh tiếp theo — mỗi job lọt thêm là thêm một
+            # lần tải asset từ R2 rồi vứt đi.
+            if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+                _mark_comfy(False, {"ok": False, "error": str(e)})
             # In traceback đầy đủ ra log Pod, chỉ trả message cho backend.
             traceback.print_exc()
             job.update(
@@ -339,6 +424,7 @@ def _worker_loop(idx: int) -> None:
 
         _fire_webhook(job)
         _evict_old()
+        log(f"{job_id} khép lại · {_mem_snapshot()}")
         _work.task_done()
 
 
@@ -380,7 +466,13 @@ class Api(BaseHTTPRequestHandler):
         path = urlparse(self.path).path.rstrip("/") or "/"
 
         if path == "/ping":  # không cần auth — dùng cho health check hạ tầng
-            return self._send(200, {"ok": True})
+            # 200 CHỈ KHI ComfyUI thật sự trả lời. Trước 27/08/2026 route này
+            # trả {"ok":true} vô điều kiện — tức nó chỉ chứng minh pod_server
+            # còn sống, đúng thứ vô dụng trong ca ComfyUI bị OOM killer giết.
+            # Cron `curl -fsS .../ping || báo động` giờ mới báo động thật.
+            ok, info, at = _comfy_status()
+            return self._send(200 if ok else 503,
+                              {"ok": ok, "comfy": info, "checkedAt": int(at)})
 
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
@@ -462,6 +554,17 @@ class Api(BaseHTTPRequestHandler):
                     log(f"idempotent: {idem[:12]}… → {prev} (không tạo job mới)")
                     return self._send(200, {"id": prev, "status": _jobs[prev]["status"]})
 
+            # ComfyUI chết thì TỪ CHỐI NGAY, đừng nhận rồi tải asset rồi mới
+            # hỏng. 27/08/2026: job pod-e091943d tải xong ảnh 2.5MB từ R2 rồi
+            # mới gặp Connection refused. 503 ở đây để backend rơi về Serverless
+            # thay vì đốt job vào một Pod không chạy được gì.
+            comfy_ok, comfy_info, _ = _comfy_status()
+            if not comfy_ok:
+                return self._send(503, {
+                    "error": "ComfyUI không phản hồi — Pod không nhận job mới",
+                    "comfy": comfy_info,
+                })
+
             if _work.qsize() >= QUEUE_MAX:
                 # 503 chứ không phải nhận rồi chết sau: backend biết ngay để
                 # hoàn credit và báo user thử lại.
@@ -513,6 +616,10 @@ def main() -> None:
     # Chờ ComfyUI TRƯỚC khi mở cổng: mở cổng sớm thì backend gửi job vào rồi
     # mới phát hiện ComfyUI chết, và job đó mất oan.
     H.wait_for_comfy(timeout_sec=int(os.environ.get("POD_COMFY_WAIT_SEC", "900")))
+
+    _mark_comfy(*_comfy_probe())
+    threading.Thread(target=_comfy_watch_loop, daemon=True).start()
+    log(f"canh ComfyUI mỗi {COMFY_WATCH_SEC:.0f}s · {_mem_snapshot()}")
 
     for i in range(CONCURRENCY):
         threading.Thread(target=_worker_loop, args=(i + 1,), daemon=True).start()

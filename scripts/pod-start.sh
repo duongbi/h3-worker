@@ -75,34 +75,14 @@ case "$TORCH_CUDA" in
 esac
 
 # ---- ComfyUI-Manager: tắt tải registry lúc khởi động ----------------------
-# Triệu chứng: hàng trăm dòng "FETCH ComfyRegistry Data: n/176" mỗi lần boot,
-# kéo dài hàng chục giây GPU trả tiền, và treo hẳn nếu api.comfy.org chậm.
-#
-# `/start.sh` của base image CÓ đặt offline, nhưng ghi vào đường dẫn CŨ
-# `user/default/ComfyUI-Manager/config.ini`. ComfyUI 0.33.0 của ta lại đọc
-# `user/__manager/config.ini` (System User API, từ 0.3.76+) — chính ComfyUI in
-# đường dẫn đó ra lúc khởi động. Nên offline chưa bao giờ ăn, kể cả trên
-# Serverless. Ghi vào CẢ HAI cho chắc, bất kể phiên bản.
-#
-# network_mode chỉ đọc được từ config.ini — không có env var, không có cờ CLI.
-# Workflow của ta chỉ dùng node core nên không cần Manager online bao giờ.
-# Cần cài node qua Manager thì đặt COMFY_MANAGER_NETWORK_MODE=public.
-MANAGER_MODE="${COMFY_MANAGER_NETWORK_MODE:-offline}"
-python - "$MANAGER_MODE" <<'PY' || log "⚠ không đặt được network_mode cho ComfyUI-Manager (bỏ qua)"
-import configparser, os, sys
-mode = sys.argv[1]
-for path in ("/comfyui/user/__manager/config.ini",
-             "/comfyui/user/default/ComfyUI-Manager/config.ini"):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    cp = configparser.ConfigParser()
-    cp.read(path)                       # file chưa có thì đọc rỗng, không lỗi
-    if not cp.has_section("default"):
-        cp.add_section("default")
-    cp.set("default", "network_mode", mode)
-    with open(path, "w") as f:
-        cp.write(f)
-    print(f"[pod-start] ComfyUI-Manager network_mode={mode} → {path}", flush=True)
-PY
+# Đã tách sang /manager-offline.sh để đường Serverless cũng được hưởng —
+# h3-entrypoint.sh gọi nó trước khi rẽ nhánh. Giữ lời gọi ở đây để
+# `bash /pod-start.sh` chạy tay (không qua entrypoint) vẫn đúng.
+# Chạy hai lần vô hại: script ghi đè cùng một giá trị.
+# Cố ý dùng `if` chứ không phải `[ ... ] && ...`: dưới `set -e`, một danh sách
+# `&&` thất bại ở vế trái làm THOÁT cả script. File thiếu thì đáng lẽ chỉ
+# chậm, hoá ra lại giết container trước khi in được lý do.
+if [ -f /manager-offline.sh ]; then bash /manager-offline.sh || true; fi
 
 # ---- ComfyUI --------------------------------------------------------------
 # --highvram: Pod sống lâu, giữ weights thường trú là mục đích chính của việc
@@ -114,15 +94,78 @@ if [ "${COMFY_SAGE_ATTENTION:-0}" = "1" ]; then
     log "SageAttention: BẬT"
 fi
 
-log "ComfyUI: python -u /comfyui/main.py $COMFY_ARGS"
-# shellcheck disable=SC2086
-python -u /comfyui/main.py $COMFY_ARGS &
-COMFY_PID=$!
-
-# Kéo theo nhau: ComfyUI chết mà pod_server còn sống thì Pod trông vẫn "khoẻ"
-# trong khi mọi job đều hỏng — kiểu lỗi tốn nhiều thời gian nhất để lần ra.
-trap 'kill $COMFY_PID 2>/dev/null || true' EXIT
-
 export COMFY_HOST="${COMFY_HOST:-127.0.0.1:8188}"
+
+start_comfy() {
+    log "ComfyUI: python -u /comfyui/main.py $COMFY_ARGS"
+    # shellcheck disable=SC2086
+    python -u /comfyui/main.py $COMFY_ARGS &
+    COMFY_PID=$!
+    log "ComfyUI PID=$COMFY_PID"
+}
+
+# `kill -0` báo "còn sống" cả với tiến trình đã chết nhưng chưa được reap
+# (zombie) — đúng trạng thái một tiến trình vừa bị OOM killer giết rơi vào
+# trong khoảnh khắc trước khi cha nó gọi wait(). Nên đọc thẳng /proc.
+alive() {
+    grep -qs '^State:[[:space:]]*[^Z]' "/proc/$1/status"
+}
+
+start_comfy
+
 log "pod_server trên cổng ${POD_PORT:-8000}"
-python -u /pod_server.py
+python -u /pod_server.py &
+SERVER_PID=$!
+
+trap 'kill "$COMFY_PID" "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
+
+# ---- Watchdog -------------------------------------------------------------
+# VÌ SAO CÓ (27/08/2026):
+#
+# Bản cũ chạy `python -u /pod_server.py` ở foreground và đặt
+# `trap 'kill $COMFY_PID' EXIT`. Comment cạnh cái trap đó mô tả CHÍNH XÁC lỗi
+# đáng sợ nhất — "ComfyUI chết mà pod_server còn sống thì Pod trông vẫn khoẻ
+# trong khi mọi job đều hỏng" — nhưng đoạn code lại canh NGƯỢC CHIỀU: nó giết
+# ComfyUI khi pod_server thoát, còn chiều kia thì bỏ trống.
+#
+# Và đúng chiều bỏ trống là chiều đã xảy ra. 16:09 ngày 27/08/2026 OOM killer
+# chọn ComfyUI vì nó là tiến trình lớn nhất. Container không hề restart.
+# pod_server sống tiếp, `/ping` vẫn trả 200, và mọi job sau đó chết với
+# "[Errno 111] Connection refused".
+#
+# Giờ thì canh cả hai chiều.
+COMFY_MAX_RESTARTS="${COMFY_MAX_RESTARTS:-10}"
+restarts=0
+
+while true; do
+    sleep 10
+
+    # pod_server chết → kéo cả Pod xuống để RunPod restart container.
+    # Không có pod_server thì Pod không còn cổng nào để nhận job: giữ nó sống
+    # chỉ để ComfyUI chạy không là đốt tiền GPU.
+    if ! alive "$SERVER_PID"; then
+        log "!! pod_server đã thoát → dừng Pod (RunPod sẽ restart container)."
+        wait "$SERVER_PID" 2>/dev/null || true
+        exit 1
+    fi
+
+    # ComfyUI chết → bật lại. Đây là ca OOM killer.
+    if ! alive "$COMFY_PID"; then
+        wait "$COMFY_PID" 2>/dev/null || true
+        restarts=$((restarts + 1))
+        log "!! ComfyUI (PID $COMFY_PID) đã chết — lần $restarts/$COMFY_MAX_RESTARTS."
+        log "!! Nghi phạm số một là OOM killer. Xác nhận bằng:"
+        log "!!   dmesg -T 2>/dev/null | grep -i 'killed process' | tail -5"
+        log "!!   cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes"
+
+        if [ "$restarts" -gt "$COMFY_MAX_RESTARTS" ]; then
+            log "!! Quá $COMFY_MAX_RESTARTS lần — dừng hẳn."
+            log "!! Bật lại mãi chỉ che mất một lỗi thật. Đọc log phía trên."
+            exit 1
+        fi
+
+        log "!! Bật lại ComfyUI. Trong lúc nạp weights, pod_server trả 503 cho"
+        log "!! /ping và /run — backend rơi về Serverless, không job nào lọt vào hố."
+        start_comfy
+    fi
+done

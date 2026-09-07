@@ -24,6 +24,15 @@ set -euo pipefail
 MODE="$(echo "${H3_MODE:-serverless}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 echo "[h3-entrypoint] H3_MODE=${MODE}" >&2
 
+# ComfyUI-Manager offline. Phải chạy TRƯỚC khi rẽ nhánh: cả hai chế độ đều
+# khởi động ComfyUI, nên cả hai đều phải trả giá cho màn FETCH ComfyRegistry
+# nếu thiếu. Trước 07/09/2026 việc này chỉ nằm trong pod-start.sh, tức đường
+# Serverless — đường có cold start đắt nhất — chưa bao giờ được vá.
+# Cố ý dùng `if` chứ không phải `[ ... ] && ...`: dưới `set -e`, một danh sách
+# `&&` thất bại ở vế trái làm THOÁT cả script. File thiếu thì đáng lẽ chỉ
+# chậm, hoá ra lại giết container trước khi in được lý do.
+if [ -f /manager-offline.sh ]; then bash /manager-offline.sh || true; fi
+
 case "$MODE" in
     pod)
         [ -f /pod-start.sh ] || { echo "[h3-entrypoint] !! thiếu /pod-start.sh trong image" >&2; exit 1; }

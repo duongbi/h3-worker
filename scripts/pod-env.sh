@@ -47,6 +47,7 @@ cat <<EOF
  DÁN VÀO: RunPod → Pod → Edit → Environment Variables
  (mỗi dòng là một cặp Key / Value)
 ===============================================================================
+H3_MODE=pod
 R2_BUCKET=$(get R2_BUCKET)
 R2_ENDPOINT_URL=$(get R2_ENDPOINT_URL)
 R2_ACCESS_KEY_ID=$(get R2_ACCESS_KEY_ID)

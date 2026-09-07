@@ -138,7 +138,8 @@ COPY src/handler.py /handler.py
 COPY src/pod_server.py    /pod_server.py
 COPY scripts/pod-start.sh /pod-start.sh
 COPY src/h3-entrypoint.sh /h3-entrypoint.sh
-RUN chmod +x /pod-start.sh /h3-entrypoint.sh
+COPY scripts/manager-offline.sh /manager-offline.sh
+RUN chmod +x /pod-start.sh /h3-entrypoint.sh /manager-offline.sh
 
 # ---- Cấu hình mặc định ---------------------------------------------------
 ENV COMFY_HOST=127.0.0.1:8188 \
